@@ -75,6 +75,7 @@ WP_PORT=8100 VITE_PORT=3130 npm start
 | `npm run db:export` / `db:import` | Save and restore the local database |
 | `npm run init` | Rename the theme for a new project |
 | `npm run site:import` | Import an existing site's database |
+| `npm run site:update` | Update WordPress and plugins, and report what moved |
 | `npm run theme:adopt` | Move an existing theme into this harness |
 
 ## Project layout
@@ -171,8 +172,32 @@ npm run site:import -- path/to/dump.sql.gz --uploads path/to/uploads
 Imports a production database into the local environment: rewrites the live
 URLs to `localhost:8000` (walking serialized data so widgets and options
 survive), renames the tables if the dump uses a prefix other than `wp_`,
-reinstalls the plugins the database says were active, and gives you a working
-`admin` / `password` login, since nobody knows the live passwords.
+reinstalls every plugin **at the version the live site was running**, and gives
+you a working `admin` / `password` login, since nobody knows the live
+passwords. It reports the live WordPress version too, with the command to pin
+this environment to it.
+
+### Updating a site you've imported
+
+```bash
+npm run site:update            # what's available, changes nothing
+npm run site:update -- --apply # back up, update, print the diff
+```
+
+The reason to import at the real versions is so you can move them yourself,
+somewhere a mistake costs nothing. `--apply` dumps the database first, updates
+WordPress and every plugin, then prints what actually changed:
+
+```
+Changed:
+  core                7.1.3 → 7.2
+  classic-editor      1.6.2 → 1.7.0
+  wordpress-importer  0.8.2 → 0.9.7
+```
+
+That list is the suspect list if something breaks. It updates the **local**
+database only — the live site still needs its own update; this is the
+rehearsal. To undo, re-import the backup it names, or `npm run wp:destroy`.
 
 ```bash
 npm run theme:adopt -- path/to/existing-theme

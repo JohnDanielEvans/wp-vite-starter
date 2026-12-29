@@ -12,7 +12,11 @@
 
 set -uo pipefail
 
-wp() { npx --no-install wp-env run cli wp "$@" > /dev/null 2>&1; }
+# The `--` matters: without it wp-env parses flags meant for wp-cli and
+# swallows any it recognises. `--version` is the one that bites — it turns
+# `plugin install --version=1.6.2` into an install of whatever is current,
+# silently.
+wp() { npx --no-install wp-env run cli -- wp "$@" > /dev/null 2>&1; }
 
 # wp-env has just reported success, but the CLI container can still be a moment
 # behind. A few quick retries is cheaper than failing the whole start.

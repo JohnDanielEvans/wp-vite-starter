@@ -66,8 +66,12 @@ fi
 # wp-cli runs inside the wp-env container. Everything it touches has to be a
 # path inside that container, which is why the dump is staged into ./sql — the
 # one directory .wp-env.json maps in for exactly this purpose.
-wp() { npx --no-install wp-env run cli wp "$@" 2>&1 | sed '/^ℹ Starting/d; /^✔ Ran/d; /^$/d'; }
-wp_quiet() { npx --no-install wp-env run cli wp "$@" > /dev/null 2>&1; }
+# The `--` matters: without it wp-env parses flags meant for wp-cli and
+# swallows any it recognises. `--version` is the one that bites — it turns
+# `plugin install --version=1.6.2` into an install of whatever is current,
+# silently.
+wp() { npx --no-install wp-env run cli -- wp "$@" 2>&1 | sed '/^ℹ Starting/d; /^✔ Ran/d; /^$/d'; }
+wp_quiet() { npx --no-install wp-env run cli -- wp "$@" > /dev/null 2>&1; }
 
 echo "▸ Checking the local environment is up..."
 if ! wp_quiet core is-installed --skip-plugins --skip-themes; then
@@ -172,22 +176,114 @@ echo "▸ Activating the theme in this repo..."
 wp_quiet theme activate src || echo "  ⚠ Could not activate ./src — activate it under Appearance → Themes."
 
 # ------------------------------------------------------------------ plugins
-# A dump records which plugins were active but contains none of their code.
+# A dump records which plugins the site had but contains none of their code.
+#
+# active_plugins is the obvious source and the wrong one twice over: it lists
+# only ACTIVE plugins, and it records no versions, so installing from it drops
+# everything that was merely installed and silently upgrades the rest to
+# whatever is current. That turns a clone into a part-upgraded site, and makes
+# a pre-existing bug indistinguishable from one an upgrade introduced.
+#
+# WordPress's own update check leaves a better record: the `checked` map in
+# _site_transient_update_plugins holds every installed plugin, active or not,
+# against its exact version.
 echo "▸ Restoring plugins recorded in the database..."
-ACTIVE=$(wp option get active_plugins --format=json --skip-plugins --skip-themes 2>/dev/null | tr -d '\r' || echo "[]")
+
+PLUGIN_PLAN=$(wp db query "SELECT option_value FROM wp_options WHERE option_name = '_site_transient_update_plugins';" --skip-column-names --silent 2>/dev/null | head -1 || true)
+ACTIVE_RAW=$(wp db query "SELECT option_value FROM wp_options WHERE option_name = 'active_plugins';" --skip-column-names --silent 2>/dev/null | head -1 || true)
+
+# Both values are PHP-serialized, so unserialize them where PHP already is.
+#
+# Passed on stdin, not in the environment: `wp-env run` executes inside a
+# container, which does not inherit the host's environment — getenv() there
+# returns nothing. base64 keeps the serialized blobs free of newlines so the
+# two can share one stream.
+PLAN=$(printf '%s %s' \
+        "$(printf '%s' "$PLUGIN_PLAN" | base64 | tr -d '\n')" \
+        "$(printf '%s' "$ACTIVE_RAW" | base64 | tr -d '\n')" \
+    | npx --no-install wp-env run cli -- php -r '
+$parts = preg_split("/\s+/", trim(stream_get_contents(STDIN)));
+$transient = @unserialize(base64_decode($parts[0] ?? ""));
+$active = @unserialize(base64_decode($parts[1] ?? ""));
+if (!is_array($active)) { $active = []; }
+
+$checked = [];
+if (is_object($transient) && isset($transient->checked) && is_array($transient->checked)) {
+    $checked = $transient->checked;
+}
+
+// Fall back to active_plugins when the transient is absent — a site with cron
+// disabled may never have written one. Versions are unknown in that case.
+if (!$checked) {
+    foreach ($active as $file) { $checked[$file] = ""; }
+}
+
+foreach ($checked as $file => $version) {
+    $slug = strpos($file, "/") !== false ? dirname($file) : basename($file, ".php");
+    $state = in_array($file, $active, true) ? "active" : "inactive";
+    echo $slug, "\t", $version, "\t", $state, "\n";
+}
+' 2>/dev/null | tr -d '\r' | grep -v "^$" || true)
+
 MISSING=""
-for entry in $(printf '%s' "$ACTIVE" | tr -d '[]"' | tr ',' ' '); do
-    slug="${entry%%/*}"
-    [ -z "$slug" ] && continue
+DRIFTED=""
+if [ -z "$PLAN" ]; then
+    echo "  No plugin record found in the dump — nothing to restore."
+fi
+
+# Read on fd 3, not stdin. wp-env/docker inside the loop read stdin and would
+# eat the rest of this list — the symptom is a loop that silently handles only
+# its first entry.
+while IFS=$(printf '\t') read -r slug version state <&3; do
+    [ -z "${slug:-}" ] && continue
+
+    # Vendored into ./plugins: that copy is the source of truth, leave it.
     if [ -d "plugins/$slug" ]; then
+        echo "  • $slug (vendored in ./plugins)"
         continue
     fi
-    if wp_quiet plugin install "$slug" --activate; then
-        echo "  ✓ $slug"
+
+    installed=0
+    # --force is required, not belt-and-braces. The dump restored WordPress's
+    # own update transient, which lists every plugin the live site had, so
+    # wp-cli believes they are installed and skips the download — reporting
+    # "Plugin already installed" and exiting 0 while wp-content/plugins stays
+    # empty. --force downloads regardless of what the database claims.
+    if [ -n "${version:-}" ] && wp_quiet plugin install "$slug" --version="$version" --force; then
+        installed=1
+        echo "  ✓ $slug $version"
+    elif wp_quiet plugin install "$slug" --force; then
+        # The recorded version is gone from wordpress.org, which happens once a
+        # plugin is pulled or old releases are cleared. Say so rather than
+        # quietly handing over a different version.
+        installed=1
+        now=$(wp plugin get "$slug" --field=version 2>/dev/null | tr -d '\r' | head -1)
+        echo "  ⚠ $slug ${version:-?} unavailable — installed ${now:-latest}"
+        DRIFTED="$DRIFTED $slug"
     else
         MISSING="$MISSING $slug"
+        continue
     fi
-done
+
+    if [ "$installed" = "1" ] && [ "$state" = "active" ]; then
+        wp_quiet plugin activate "$slug" || echo "  ⚠ could not activate $slug"
+    fi
+done 3<<EOF
+$PLAN
+EOF
+
+# ---------------------------------------------------------------- wp core
+# The dump was written by a particular WordPress version. Running it against a
+# newer core works, but it is not the same site, and core upgrades run database
+# migrations that cannot be undone by re-importing alone.
+CORE_VERSION=$(wp db query "SELECT option_value FROM wp_options WHERE option_name = '_site_transient_update_core';" --skip-column-names --silent 2>/dev/null | head -1 \
+    | npx --no-install wp-env run cli -- php -r '
+$raw = stream_get_contents(STDIN);
+$t = @unserialize(trim($raw));
+echo (is_object($t) && !empty($t->version_checked)) ? $t->version_checked : "";
+' 2>/dev/null | tr -d '\r' || true)
+
+LOCAL_CORE=$(wp core version 2>/dev/null | tr -d '\r' | head -1)
 
 # ------------------------------------------------------------------- admin
 # The dump's users are the live site's, and nobody knows those passwords. Make
@@ -219,9 +315,28 @@ echo "✓ Import complete — $LOCAL_URL"
 echo "  Admin: $LOCAL_URL/wp-admin  (admin / password)"
 if [ -n "$MISSING" ]; then
     echo ""
-    echo "⚠ These plugins were active on the live site but are not on wordpress.org"
+    echo "⚠ These plugins were on the live site but are not on wordpress.org"
     echo "  (premium or custom). Drop each into ./plugins/ and activate it:"
     for m in $MISSING; do echo "    - $m"; done
+fi
+if [ -n "$DRIFTED" ]; then
+    echo ""
+    echo "⚠ These are NOT at the live site's version — the recorded release is no"
+    echo "  longer downloadable, so the current one was installed instead:"
+    for d in $DRIFTED; do echo "    - $d"; done
+fi
+if [ -n "$CORE_VERSION" ] && [ "$CORE_VERSION" != "$LOCAL_CORE" ]; then
+    echo ""
+    echo "⚠ WordPress core differs: the dump came from $CORE_VERSION, this"
+    echo "  environment runs ${LOCAL_CORE:-unknown}. Core upgrades run database"
+    echo "  migrations, so the clone is not strictly faithful. To match it:"
+    echo ""
+    echo "    WP_CORE=$CORE_VERSION npm run wp:ports && npm run wp:restart"
+    echo ""
+    echo "  then re-run this import, since the migrations have already run."
+elif [ -n "$CORE_VERSION" ]; then
+    echo ""
+    echo "  WordPress core matches the dump ($CORE_VERSION)."
 fi
 if [ -z "$UPLOADS_SRC" ]; then
     echo ""

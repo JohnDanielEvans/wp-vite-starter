@@ -36,6 +36,7 @@
     "wp:prune": "bash scripts/wp-prune.sh",
     "init": "bash scripts/new-project.sh",
     "site:import": "bash scripts/site-import.sh",
+    "site:update": "bash scripts/site-update.sh",
     "theme:adopt": "bash scripts/theme-adopt.sh",
     "lint:check": "npm run lint:html && npm run lint:style && npm run lint:es",
     "lint:html": "markuplint 'src/**/*.{html,php}'",

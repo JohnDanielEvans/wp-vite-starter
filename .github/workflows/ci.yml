@@ -169,7 +169,7 @@ jobs:
 
           # The afterStart hook should have activated it; without that a fresh
           # database comes up on a WordPress default theme and still returns 200.
-          active=$(npx --no-install wp-env run cli wp theme list --status=active --field=name 2>/dev/null | tr -d '\r' | tr -d '\n')
+          active=$(npx --no-install wp-env run cli -- wp theme list --status=active --field=name 2>/dev/null | tr -d '\r' | tr -d '\n')
           if [ "$active" != "src" ]; then
             echo "::error::Active theme is '${active:-none}', expected 'src' — the afterStart hook did not run"
             exit 1
