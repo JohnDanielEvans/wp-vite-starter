@@ -66,7 +66,6 @@
     "domutils": "^4.1.2",
     "follow-redirects": "^1.16.3",
     "isomorphic-git": "^1.47.1",
-    "minimatch": "^11.0.30",
     "semver": "^7.8.6",
     "body-parser": "^1.20.9",
     "engine.io": "^6.6.13",
@@ -74,7 +73,11 @@
     "fast-xml-parser": "^5.12.2",
     "parse5": "^8.1.1",
     "ws": "^8.23.4",
-    "glob": "^15.0.19"
+    "glob": "^15.0.19",
+    "ua-parser-js": "^1.0.42",
+    "@markuplint/file-resolver": {
+      "minimatch": "^11.0.30"
+    }
   },
   "lint-staged": {
     "*.{html,php}": "markuplint",
